@@ -98,24 +98,110 @@ def cluster(o):
         g["Segmen"] = g.pop("C").map(dict(zip(order, names)))
     return g.sort_values("Omzet", ascending=False)
 
-def make_pdf(kpi, advice, prod, prov, daily):
-    pdf = FPDF(); pdf.set_auto_page_break(True, 15); pdf.add_page()
-    def text(s, size=10, style=""):
-        pdf.set_font("Helvetica", style, size)
-        pdf.multi_cell(0, size*.55, str(s).encode("latin-1","replace").decode("latin-1"), new_x="LMARGIN", new_y="NEXT")
-    text("Laporan Pusat Aneka Dapur", 18, "B")
-    for k, v in kpi.items(): text(f"{k}: {v}", 11)
+def diagnose(o, inc, daily):
+    D = []
+    add = lambda *a: D.append(a)  # judul, temuan, kenapa, saran, rekomendasi
+    pct = lambda a, b: a / b - 1 if b else 0
     if daily is not None:
-        fig, ax = plt.subplots(figsize=(8,3)); ax.plot(daily.index, daily.values, color=RED)
-        ax.set_title("Unit terjual per hari"); fig.autofmt_xdate()
-        b = io.BytesIO(); fig.savefig(b, dpi=150, bbox_inches="tight"); plt.close(fig); pdf.image(b, w=185)
-    text("Problem, saran, dan rekomendasi", 14, "B")
-    for p, s, r in advice: text(f"Problem: {p}", 10, "B"); text(f"Saran: {s}"); text(f"Rekomendasi: {r}"); pdf.ln(2)
+        low = daily.values < .6 * daily.median()
+        d = daily.iloc[:len(daily) - (int(np.argmin(low[::-1])) if not low.all() else 0)]
+        if len(d) >= 8:
+            h = len(d) // 2
+            A = o[o.Tanggal.isin(d.index[:h])]; B = o[o.Tanggal.isin(d.index[-h:])]
+            oa, ob = A["SKU Subtotal After Discount"].sum(), B["SKU Subtotal After Discount"].sum()
+            qa, qb = A.Quantity.sum(), B.Quantity.sum()
+            dq, dp = pct(qb, qa), pct(ob / max(qb, 1), oa / max(qa, 1))
+            delta = (B.groupby("Produk")["SKU Subtotal After Discount"].sum()).sub(A.groupby("Produk")["SKU Subtotal After Discount"].sum(), fill_value=0).sort_values()
+            down = ob < oa
+            mover = delta.index[0] if down else delta.index[-1]
+            add("Omzet " + ("relatif stabil" if abs(pct(ob, oa)) < .03 else "turun" if down else "naik"),
+                f"{h} hari terakhir {rp(ob)} vs {h} hari awal {rp(oa)} ({pct(ob, oa):+.1%}).",
+                f"Unit terjual {dq:+.1%} dan harga rata-rata per unit {dp:+.1%}, jadi faktor utamanya {'jumlah unit' if abs(dq) >= abs(dp) else 'harga/bauran produk'}. Perubahan terbesar: {mover[:70]} ({rp(delta[mover])}). Data tidak memuat trafik atau iklan, sehingga pemicu di baliknya perlu dicek.",
+                "Bandingkan jadwal live, konten, affiliate, stok, dan harga produk tersebut pada kedua periode." if down else "Catat promo dan konten yang berjalan agar bisa diulang.",
+                "Uji satu perubahan per minggu pada produk tersebut, lalu ukur unit per hari." if down else "Amankan stok produk pendorong dan ulangi pola promonya.")
+            add("Penjualan harian belum stabil",
+                f"Rentang {d.min():.0f} sampai {d.max():.0f} unit per hari, rata-rata {d.mean():.1f}.",
+                f"Hari puncak {d.idxmax():%d/%m} dan tersepi {d.idxmin():%d/%m}; variasi {d.std()/d.mean():.0%} dari rata-rata.",
+                "Telusuri aktivitas pada hari puncak (promo, live, affiliate).", "Jadwalkan aktivitas yang sama pada hari yang biasanya sepi dan bandingkan hasilnya.")
+        share = o.groupby("Produk").Quantity.sum().sort_values(ascending=False) / o.Quantity.sum()
+        add("Ketergantungan pada sedikit produk", f"Tiga produk teratas menyumbang {share.head(3).sum():.1%} unit.",
+            f"{share.index[0][:70]} sendiri {share.iloc[0]:.1%}; {(share < .03).sum()} dari {len(share)} produk di bawah 3%.",
+            "Dorong produk menengah agar risiko tidak menumpuk.", "Bundling produk terlaris dengan satu produk menengah dan beri komisi affiliate khusus.")
+    if not inc.empty:
+        S = lambda c: num(inc[c]).sum() if c in inc else 0
+        rev, fee, gross, ref = S("Total Pendapatan"), -S("Total Biaya"), S("Subtotal setelah diskon penjual"), -S("Total pengembalian dana setelah diskon")
+        if gross > 0 and ref > 0:
+            n = (num(inc["Total pengembalian dana setelah diskon"]) < 0).sum()
+            add("Pengembalian dana", f"{rp(ref)} atau {ref/gross:.1%} dari subtotal penjualan, pada {n} transaksi.",
+                "File income tidak mencatat alasan. Kemungkinan yang perlu diperiksa: batal/gagal kirim COD, barang rusak, atau tidak sesuai deskripsi.",
+                "Rekap alasan tiap transaksi refund di Seller Center.", "Perbaiki sesuai alasan terbanyak: packing, foto dan ukuran produk, atau konfirmasi pesanan COD.")
+        if rev > 0:
+            f = inc[[c for c in inc if c.startswith(("Biaya","Komisi"))]].apply(num).sum().sort_values().head(3)
+            add("Biaya platform besar", f"{rp(fee)} atau {fee/rev:.1%} dari total pendapatan.",
+                "Komponen terbesar: " + ", ".join(f"{k} ({rp(-v)})" for k, v in f.items()) + ".",
+                "Hitung ulang harga jual dengan memasukkan persentase potongan ini.", "Evaluasi program berbiaya opsional: hentikan sementara pada satu produk dan bandingkan laba per unit.")
+    return D
+
+def make_pdf(o, inc, daily, prod, prov, D, kpi):
+    clean = lambda s: str(s).encode("latin-1", "replace").decode("latin-1")
+    pdf = FPDF(); pdf.set_margins(18, 16); pdf.set_auto_page_break(True, 18); pdf.add_page()
+    def text(s, size=10, style="", color=(29,42,48)):
+        pdf.set_font("Helvetica", style, size); pdf.set_text_color(*color)
+        pdf.multi_cell(0, size*.52, clean(s), new_x="LMARGIN", new_y="NEXT")
+    def head(s):
+        if pdf.get_y() > 225: pdf.add_page()
+        pdf.ln(5); text(s, 14, "B", (198,47,47))
+        pdf.set_draw_color(198,47,47); pdf.line(18, pdf.get_y()+1, 192, pdf.get_y()+1); pdf.ln(4)
+    def table(rows, widths, align="LEFT"):
+        pdf.set_font("Helvetica", "", 9); pdf.set_text_color(29,42,48); pdf.set_draw_color(205,210,214)
+        with pdf.table(col_widths=widths, text_align=align, line_height=5, padding=1.5) as t:
+            for r in rows: t.row([clean(c) for c in r])
+    def chart(series):
+        fig, ax = plt.subplots(figsize=(8,2.8))
+        for label, s in series: ax.plot(s.index, s.values, marker="o", ms=3, label=label)
+        ax.grid(alpha=.3); ax.legend(); fig.autofmt_xdate()
+        b = io.BytesIO(); fig.savefig(b, dpi=160, bbox_inches="tight"); plt.close(fig)
+        if pdf.get_y() > 210: pdf.add_page()
+        pdf.image(b, w=174)
+    text("Laporan Penjualan", 22, "B")
+    if daily is not None: text(f"Periode pesanan {daily.index[0]:%d/%m/%Y} sampai {daily.index[-1]:%d/%m/%Y}", 11)
+    head("Ringkasan"); table([["Indikator","Nilai"], *kpi.items()], (1,1))
     if prod is not None:
-        text("10 produk teratas", 14, "B")
-        for n, x in prod.head(10).iterrows(): text(f"- {n[:65]} | {x.Qty:.0f} unit | {rp(x.Omzet)} | {x.Segmen}", 9)
-        text("5 provinsi teratas", 14, "B")
-        for n, v in prov.head(5).items(): text(f"- {n}: {v:.0f} unit")
+        head("Peringkat penjualan produk")
+        total = prod.Qty.sum()
+        table([["No","Produk","Unit","Kontribusi","Segmen"]] + [[k, n[:80], f"{x.Qty:.0f}", f"{x.Qty/total:.1%}", x.Segmen] for k, (n, x) in enumerate(prod.sort_values("Qty", ascending=False).iterrows(), 1)] + [["","Total",f"{total:.0f}","100%",""]], (8,55,10,15,17))
+    if not inc.empty:
+        S = lambda c: num(inc[c]).sum() if c in inc else 0
+        rev, fee, net = S("Total Pendapatan"), S("Total Biaya"), S("Jumlah penyelesaian pembayaran")
+        parts = {c: S(c) for c in inc if c.startswith(("Biaya","Komisi","PPh")) or c == "Ongkir"}
+        parts = {k: v for k, v in parts.items() if v}
+        lg = "Biaya layanan logistik"  # pada sebagian ekspor sudah termasuk di Ongkir
+        if lg in parts and abs(fee - sum(parts.values()) + parts[lg]) < 1: parts.pop(lg)
+        rows = [["Komponen","Jumlah"], ["TOTAL PENDAPATAN", rp(rev)]]
+        rows += [["   " + c, rp(S(c))] for c in ["Subtotal setelah diskon penjual","Total pengembalian dana setelah diskon"]]
+        rows += [["TOTAL BIAYA", rp(fee)]] + [["   " + k, rp(v)] for k, v in sorted(parts.items(), key=lambda x: x[1])]
+        other = fee - sum(parts.values())
+        rows += ([["   Lainnya", rp(other)]] if abs(other) >= 1 else []) + [["TOTAL PENYESUAIAN", rp(net - rev - fee)], ["JUMLAH PENYELESAIAN PEMBAYARAN", rp(net)]]
+        head("Detail penyelesaian pembayaran"); table(rows, (2,1), ("LEFT","RIGHT"))
+    if daily is not None:
+        low = daily.values < .6 * daily.median()
+        y = daily.iloc[:len(daily) - (int(np.argmin(low[::-1])) if not low.all() else 0)]
+        head("Penjualan harian")
+        table([["","Tanggal","Unit"], ["Tertinggi", f"{y.idxmax():%d/%m}", f"{y.max():.0f}"], ["Terendah", f"{y.idxmin():%d/%m}", f"{y.min():.0f}"]], (2,1,1))
+        text(f"Data dianalisis sampai {y.index[-1]:%d/%m}. Hari sesudahnya dikecualikan karena pesanannya belum banyak berstatus selesai.", 8)
+        chart([("Unit terjual", y)])
+        if len(y) >= 14:
+            fc, best, mae = forecast(y.values.astype(float))
+            idx = pd.date_range(y.index[-1] + pd.Timedelta(days=1), periods=7)
+            head("Forecast 7 hari"); text(f"Metode terbaik: {best} (MAE {mae[best]:.1f} unit). Total perkiraan {fc.sum():.0f} unit.")
+            chart([("Aktual", y), ("Prediksi", pd.Series(fc, index=idx))])
+        head("Lima wilayah teratas")
+        table([["Provinsi","Unit","Kontribusi"]] + [[n, f"{v:.0f}", f"{v/prov.sum():.1%}"] for n, v in prov.head(5).items()], (3,1,1))
+    head("Problem, penyebab, saran, dan rekomendasi")
+    for k, (judul, temuan, kenapa, saran, rek) in enumerate(D, 1):
+        if pdf.get_y() > 220: pdf.add_page()
+        text(f"{k}. {judul}", 11, "B"); pdf.ln(1)
+        table([["Aspek","Penjelasan"], ["Temuan", temuan], ["Kenapa", kenapa], ["Saran", saran], ["Rekomendasi", rek]], (1,4)); pdf.ln(4)
     return bytes(pdf.output())
 
 st.markdown('<div class="hero"><b>Pusat Aneka Dapur</b>Dari pesanan masuk sampai uang cair, plus apa yang perlu dibenahi.</div>', unsafe_allow_html=True)
@@ -199,6 +285,7 @@ if not inc.empty:
             if len(odd): advice.append((f"{len(odd)} transaksi terdeteksi berpotongan tidak wajar (Isolation Forest).", "Cek rincian biayanya di Seller Center.", "Ajukan banding bila ada potongan yang tidak sesuai."))
 
 with tabs[5]:
-    for k, (p, s, r_) in enumerate(advice):
-        st.markdown(f'<div class="struk" style="border-color:{RED if k%2==0 else GREEN}"><h3 style="color:{INK}">{p}</h3><b>Saran:</b> {s}<br><b>Rekomendasi:</b> {r_}</div>', unsafe_allow_html=True)
-    st.download_button("Unduh laporan PDF", make_pdf(kpi, advice, prod, prov, daily), "laporan_pusat_aneka_dapur.pdf", "application/pdf")
+    D = diagnose(o, inc, daily)
+    for k, (j, t, w, sr, rk) in enumerate(D):
+        st.markdown(f'<div class="struk" style="border-color:{RED if k%2==0 else GREEN}"><h3 style="color:{INK}">{j}</h3><b>Temuan:</b> {t}<br><b>Kenapa:</b> {w}<br><b>Saran:</b> {sr}<br><b>Rekomendasi:</b> {rk}</div>', unsafe_allow_html=True)
+    st.download_button("Unduh laporan PDF", make_pdf(o, inc, daily, prod, prov, D, kpi), "laporan_penjualan.pdf", "application/pdf")
