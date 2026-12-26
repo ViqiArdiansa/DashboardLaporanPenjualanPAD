@@ -98,6 +98,56 @@ def cluster(o):
         g["Segmen"] = g.pop("C").map(dict(zip(order, names)))
     return g.sort_values("Omzet", ascending=False)
 
+def figures(o, inc):
+    out = []
+    def add(title, s, kind="barh", money=False, note=None):
+        s = s[s != 0]
+        if s.empty: return
+        fmt = rp if money else (lambda v: f"{v:,.0f}")
+        fig, ax = plt.subplots(figsize=(8, max(3, .38*len(s)) if kind == "barh" else 3.2))
+        names = [str(i)[:42] for i in s.index]
+        if kind == "barh":
+            bars = ax.barh(names, s.values, color=GREEN); ax.invert_yaxis()
+            ax.bar_label(bars, [fmt(v) for v in s.values], fontsize=7, padding=2); ax.margins(x=.18)
+        elif kind == "pie":
+            _, _, pct = ax.pie(s.values, autopct="%1.1f%%", pctdistance=.8, wedgeprops={"width":.4}, textprops={"fontsize":8})
+            ax.legend(names, loc="center left", bbox_to_anchor=(1, .5), fontsize=8)
+        else:
+            x = np.arange(len(s)); (ax.plot if kind == "line" else ax.bar)(x, s.values, color=RED)
+            step = max(1, len(s)//12); ax.set_xticks(x[::step], names[::step], rotation=45, fontsize=8)
+        ax.set_title(title, fontsize=11, fontweight="bold"); ax.spines[["top","right"]].set_visible(False)
+        fig.tight_layout()
+        out.append((title, fig, note or f"Tertinggi: {str(s.idxmax())[:70]} ({fmt(s.max())}). Terendah: {str(s.idxmin())[:70]} ({fmt(s.min())})."))
+    if not o.empty:
+        g = lambda c, v="Quantity": o.groupby(c)[v].sum().sort_values(ascending=False)
+        add("Unit per produk", g("Produk"))
+        add("Omzet per produk", g("Produk", "SKU Subtotal After Discount"), money=True)
+        day = o.groupby("Tanggal")["SKU Subtotal After Discount"].sum().asfreq("D", fill_value=0)
+        day.index = day.index.strftime("%d/%m/%y")
+        add("Omzet harian", day, "line", True)
+        t = pd.to_datetime(o["Created Time"], dayfirst=True)
+        hour = o.groupby(t.dt.hour).Quantity.sum(); hour.index = [f"{h:02d}.00" for h in hour.index]
+        add("Unit per jam pemesanan", hour, "bar")
+        dow = o.groupby(t.dt.dayofweek).Quantity.sum(); dow.index = [["Sen","Sel","Rab","Kam","Jum","Sab","Min"][i] for i in dow.index]
+        add("Unit per hari dalam seminggu", dow, "bar", note="Total per nama hari; jumlah hari yang sama dalam periode bisa berbeda.")
+        add("Unit per provinsi", g("Provinsi").head(15))
+        for col, title in [("Payment Method","Metode pembayaran"), ("Order Channel","Sumber pesanan"), ("Purchase Channel","Kanal pembelian"),
+                           ("Product Category","Kategori produk"), ("Shipping Provider Name","Jasa kirim")]:
+            if col in o:
+                s = o.drop_duplicates(["Order ID"] if col != "Product Category" else ["Order ID", col])[col].fillna("Tidak diketahui").value_counts()
+                if len(s) > 6: s = pd.concat([s.head(5), pd.Series({"Lainnya": s.iloc[5:].sum()})])
+                add(title + " (jumlah pesanan)", s, "pie")
+    if not inc.empty:
+        S = lambda c: num(inc[c]).sum() if c in inc else 0
+        fees = pd.Series({c: -S(c) for c in inc if c.startswith(("Biaya","Komisi","PPh")) or c == "Ongkir"}, dtype=float)
+        lg = "Biaya layanan logistik"  # bisa sudah termasuk di Ongkir
+        if lg in fees and abs(-S("Total Biaya") - fees.sum() + fees[lg]) < 1: fees = fees.drop(lg)
+        add("Rincian biaya platform", fees[fees > 0].sort_values(ascending=False), money=True)
+        add("Dari penjualan ke uang cair", pd.Series({"Subtotal penjualan": S("Subtotal setelah diskon penjual"),
+            "Pengembalian dana": -S("Total pengembalian dana setelah diskon"), "Total biaya": -S("Total Biaya"),
+            "Uang cair": S("Jumlah penyelesaian pembayaran")}), money=True, note="Perbandingan nilai; pengembalian dana dan biaya adalah pengurang.")
+    return out
+
 def diagnose(o, inc, daily):
     D = []
     add = lambda *a: D.append(a)  # judul, temuan, kenapa, saran, rekomendasi
@@ -197,6 +247,13 @@ def make_pdf(o, inc, daily, prod, prov, D, kpi):
             chart([("Aktual", y), ("Prediksi", pd.Series(fc, index=idx))])
         head("Lima wilayah teratas")
         table([["Provinsi","Unit","Kontribusi"]] + [[n, f"{v:.0f}", f"{v/prov.sum():.1%}"] for n, v in prov.head(5).items()], (3,1,1))
+    head("Diagram rinci")
+    for _, fig, note in figures(o, inc):
+        b = io.BytesIO(); fig.savefig(b, format="png", dpi=150, bbox_inches="tight")
+        w, h = fig.get_size_inches(); plt.close(fig)
+        width = min(174, 230*w/h)
+        if pdf.get_y() + width*h/w + 18 > 275: pdf.add_page()
+        pdf.image(b, w=width); text(note, 9); pdf.ln(4)
     head("Problem, penyebab, saran, dan rekomendasi")
     for k, (judul, temuan, kenapa, saran, rek) in enumerate(D, 1):
         if pdf.get_y() > 220: pdf.add_page()
@@ -212,12 +269,20 @@ if o.empty and inc.empty: st.error("Kolom tidak dikenali. Gunakan ekspor pesanan
 with st.sidebar.expander("Hasil cleaning"): st.write(log)
 
 kpi, advice, prod, prov, daily = {}, [], None, None, None
-tabs = st.tabs(["Ringkasan","Produk","Peta","Prediksi","Uang cair","Saran dan PDF"])
+tabs = st.tabs(["Ringkasan","Produk","Peta","Prediksi","Uang cair","Saran dan PDF","Diagram"])
+tgl_inc = pd.to_datetime(inc["Waktu pemesanan"], errors="coerce") if "Waktu pemesanan" in inc else pd.Series(dtype="datetime64[ns]")
+semua = pd.concat([o["Tanggal"] if not o.empty else tgl_inc.iloc[:0], tgl_inc]).dropna()
+if len(semua):
+    lo, hi = semua.min().date(), semua.max().date()
+    r = st.sidebar.date_input("Periode (tanggal pesanan)", (lo, hi), pd.Timestamp("2000-01-01").date(), pd.Timestamp("2100-12-31").date(), format="DD/MM/YYYY")
+    if len(r) != 2: st.info("Pilih juga tanggal akhir."); st.stop()
+    if tuple(r) != (lo, hi):
+        a_, b_ = pd.Timestamp(r[0]), pd.Timestamp(r[1]) + pd.Timedelta(days=1)
+        if not o.empty: o = o[(o.Tanggal >= a_) & (o.Tanggal < b_)]
+        if len(tgl_inc): inc = inc[(tgl_inc >= a_) & (tgl_inc < b_)]
+    if o.empty and inc.empty:
+        st.warning(f"Tidak ada data pada periode ini. Data yang diunggah mencakup {lo:%d/%m/%Y} sampai {hi:%d/%m/%Y}."); st.stop()
 if not o.empty:
-    lo, hi = o.Tanggal.min().date(), o.Tanggal.max().date()
-    r = st.sidebar.date_input("Rentang tanggal pesanan", (lo, hi), lo, hi)
-    if len(r) == 2: o = o[o.Tanggal.between(pd.Timestamp(r[0]), pd.Timestamp(r[1]))]
-    if o.empty: st.warning("Tidak ada pesanan pada rentang ini."); st.stop()
     orders = o.drop_duplicates("Order ID")
     daily = o.groupby("Tanggal").Quantity.sum().asfreq("D", fill_value=0)
     prod = cluster(o); prov = o.groupby("Provinsi").Quantity.sum().sort_values(ascending=False)
@@ -269,10 +334,10 @@ if not inc.empty:
     top = fees.head(6)
     labels = ["Total pendapatan", *top.index, "Biaya lain", "Penyesuaian", "Cair"]
     vals = [rev, *top.values, fee - top.sum(), net - rev - fee, net]
-    kpi.update({"Uang cair (seluruh file income)": rp(net), "Total biaya platform": rp(fee)})
+    kpi.update({"Uang cair": rp(net), "Total biaya platform": rp(fee)})
     with tabs[4]:
         st.plotly_chart(go.Figure(go.Waterfall(x=labels, y=vals, measure=["absolute"] + ["relative"]*(len(vals)-2) + ["total"], decreasing={"marker":{"color":RED}}, totals={"marker":{"color":GREEN}})).update_layout(height=520))
-        st.caption("Mengikuti seluruh isi file income, tidak terpengaruh filter tanggal.")
+        st.caption("Mengikuti periode yang dipilih, berdasarkan tanggal pesanan.")
         if rev > 0 and len(top):
             advice.append((f"Biaya memotong {-fee/rev:.1%} dari pendapatan.", "Masukkan potongan ini ke perhitungan harga jual.", f"Tinjau dulu '{top.index[0]}' ({rp(-top.iloc[0])}), biaya terbesar."))
         x = inc[inc["Total Pendapatan"] > 0].copy()
@@ -289,3 +354,6 @@ with tabs[5]:
     for k, (j, t, w, sr, rk) in enumerate(D):
         st.markdown(f'<div class="struk" style="border-color:{RED if k%2==0 else GREEN}"><h3 style="color:{INK}">{j}</h3><b>Temuan:</b> {t}<br><b>Kenapa:</b> {w}<br><b>Saran:</b> {sr}<br><b>Rekomendasi:</b> {rk}</div>', unsafe_allow_html=True)
     st.download_button("Unduh laporan PDF", make_pdf(o, inc, daily, prod, prov, D, kpi), "laporan_penjualan.pdf", "application/pdf")
+with tabs[6]:
+    for _, fig, note in figures(o, inc):
+        st.pyplot(fig); plt.close(fig); st.caption(note)
