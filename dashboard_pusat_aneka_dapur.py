@@ -98,6 +98,17 @@ def cluster(o):
         g["Segmen"] = g.pop("C").map(dict(zip(order, names)))
     return g.sort_values("Omzet", ascending=False)
 
+def affiliates(o, inc):
+    if o.empty or "Creator Handle" not in o or o["Creator Handle"].dropna().eq("").all(): return pd.DataFrame()
+    x = o.assign(Kreator=o["Creator Handle"].replace("", np.nan))
+    a = x.dropna(subset=["Kreator"]).groupby("Kreator").agg(Pesanan=("Order ID","nunique"), Unit=("Quantity","sum"), Omzet=("SKU Subtotal After Discount","sum"))
+    a["Kontribusi omzet"] = a.Omzet / o["SKU Subtotal After Discount"].sum()
+    if not inc.empty and "Komisi Afiliasi" in inc:
+        k = (-num(inc["Komisi Afiliasi"])).groupby(inc["ID Pesanan/Penyesuaian"]).sum()
+        u = x.drop_duplicates("Order ID").dropna(subset=["Kreator"])
+        a["Komisi tercatat"] = u["Order ID"].map(k).fillna(0).groupby(u.Kreator).sum()
+    return a.sort_values("Omzet", ascending=False)
+
 def figures(o, inc):
     out = []
     def add(title, s, kind="barh", money=False, note=None):
@@ -137,6 +148,13 @@ def figures(o, inc):
                 s = o.drop_duplicates(["Order ID"] if col != "Product Category" else ["Order ID", col])[col].fillna("Tidak diketahui").value_counts()
                 if len(s) > 6: s = pd.concat([s.head(5), pd.Series({"Lainnya": s.iloc[5:].sum()})])
                 add(title + " (jumlah pesanan)", s, "pie")
+    a = affiliates(o, inc)
+    if not a.empty:
+        add("10 kreator dengan omzet terbesar", a.Omzet.head(10), money=True)
+        add("10 kreator dengan unit terbanyak", a.Unit.sort_values(ascending=False).head(10))
+        via = a.Omzet.sum()
+        add("Omzet lewat kreator vs tanpa kreator", pd.Series({"Lewat kreator": via, "Tanpa kreator": o["SKU Subtotal After Discount"].sum() - via}), "pie",
+            note="Kreator diambil dari kolom Creator Handle. Akun milik toko sendiri, jika ada, ikut terhitung.")
     if not inc.empty:
         S = lambda c: num(inc[c]).sum() if c in inc else 0
         fees = pd.Series({c: -S(c) for c in inc if c.startswith(("Biaya","Komisi","PPh")) or c == "Ongkir"}, dtype=float)
@@ -247,6 +265,14 @@ def make_pdf(o, inc, daily, prod, prov, D, kpi):
             chart([("Aktual", y), ("Prediksi", pd.Series(fc, index=idx))])
         head("Lima wilayah teratas")
         table([["Provinsi","Unit","Kontribusi"]] + [[n, f"{v:.0f}", f"{v/prov.sum():.1%}"] for n, v in prov.head(5).items()], (3,1,1))
+    a = affiliates(o, inc)
+    if not a.empty:
+        head("Kontribusi afiliator")
+        komisi = "Komisi tercatat" in a
+        table([["Kreator","Pesanan","Unit","Omzet","Kontribusi"] + (["Komisi"] if komisi else [])] +
+              [[n, f"{r.Pesanan:.0f}", f"{r.Unit:.0f}", rp(r.Omzet), f"{r['Kontribusi omzet']:.1%}"] + ([rp(r["Komisi tercatat"])] if komisi else []) for n, r in a.head(10).iterrows()],
+              (30,12,10,20,14) + ((17,) if komisi else ()))
+        if komisi: text("Komisi hanya mencakup pesanan yang ID-nya sudah ada di file income.", 8)
     head("Diagram rinci")
     for _, fig, note in figures(o, inc):
         b = io.BytesIO(); fig.savefig(b, format="png", dpi=150, bbox_inches="tight")
@@ -355,5 +381,8 @@ with tabs[5]:
         st.markdown(f'<div class="struk" style="border-color:{RED if k%2==0 else GREEN}"><h3 style="color:{INK}">{j}</h3><b>Temuan:</b> {t}<br><b>Kenapa:</b> {w}<br><b>Saran:</b> {sr}<br><b>Rekomendasi:</b> {rk}</div>', unsafe_allow_html=True)
     st.download_button("Unduh laporan PDF", make_pdf(o, inc, daily, prod, prov, D, kpi), "laporan_penjualan.pdf", "application/pdf")
 with tabs[6]:
+    a = affiliates(o, inc)
+    if not a.empty:
+        st.subheader("Kontribusi afiliator"); st.dataframe(a)
     for _, fig, note in figures(o, inc):
         st.pyplot(fig); plt.close(fig); st.caption(note)
